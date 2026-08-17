@@ -22,20 +22,11 @@ export class NonceManager {
    * The caller MUST call `release(accountId, sequence)` on submission failure.
    */
   async reserve(accountId: string): Promise<bigint> {
-    await this.waitForLock(accountId);
-
-    let resolve!: () => void;
-    const lock = new Promise<void>(r => { resolve = r; });
-    this.locks.set(accountId, lock);
-
-    try {
+    return this.withLock(accountId, async () => {
       const seq = await this.nextSequence(accountId);
       this.cache.set(accountId, seq + 1n);
       return seq;
-    } finally {
-      this.locks.delete(accountId);
-      resolve();
-    }
+    });
   }
 
   /** Return a sequence that was never submitted so it can be reused. */
@@ -48,8 +39,29 @@ export class NonceManager {
 
   /** Force a fresh read from the network (e.g. after fee-bump or manual tx). */
   async refresh(accountId: string): Promise<void> {
-    this.cache.delete(accountId);
-    await this.nextSequence(accountId); // warms the cache
+    return this.withLock(accountId, async () => {
+      this.cache.delete(accountId);
+      await this.nextSequence(accountId); // warms the cache
+    });
+  }
+
+  private async withLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const prevLock = this.locks.get(accountId) ?? Promise.resolve();
+    let resolveLock!: () => void;
+    const currentLock = new Promise<void>(resolve => {
+      resolveLock = resolve;
+    });
+    this.locks.set(accountId, currentLock);
+
+    try {
+      await prevLock;
+      return await fn();
+    } finally {
+      if (this.locks.get(accountId) === currentLock) {
+        this.locks.delete(accountId);
+      }
+      resolveLock();
+    }
   }
 
   private async nextSequence(accountId: string): Promise<bigint> {
@@ -60,10 +72,5 @@ export class NonceManager {
       .then(a => BigInt(a.sequenceNumber()));
     this.cache.set(accountId, seq + 1n);
     return seq + 1n;
-  }
-
-  private async waitForLock(accountId: string): Promise<void> {
-    const existing = this.locks.get(accountId);
-    if (existing) await existing;
   }
 }
